@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 import polars as pl
-from catboost import CatBoostClassifier, Pool
+from catboost import CatBoost, CatBoostClassifier, CatBoostRanker, Pool, sum_models
 
 ROOT = Path(__file__).resolve().parent
 FEATURES = re.findall(r"^FEATURE\((\w+),", (ROOT / "features.inc").read_text(), re.M)
@@ -32,30 +32,82 @@ def from_file(path):
     return records[order]
 
 
-def make_model(train, iterations=320, seed=SEED, depth=7):
+# The second classifier additionally sees pair-level and chronological features.
+CORE = FEATURES.index("peak_pair")
+COMMON = dict(task_type="CPU", thread_count=THREADS, allow_writing_files=False, verbose=60)
+
+
+def fit_member(train, member):
+    y = train[:, LABEL]
     weights = 1 / IDEAL[np.minimum(10, train[:, NREL]) - 1]
-    pool = Pool(
-        np.ascontiguousarray(features(train)),
-        train[:, LABEL],
-        weight=weights,
-        feature_names=FEATURES,
-        thread_count=THREADS,
-    )
-    clf = CatBoostClassifier(
-        loss_function="Logloss",
-        depth=depth,
-        iterations=iterations,
-        learning_rate=0.085,
-        l2_leaf_reg=3.0,
-        random_seed=seed,
-        border_count=96,
-        task_type="CPU",
-        thread_count=THREADS,
-        allow_writing_files=False,
-        verbose=80,
-    )
-    clf.fit(pool)
-    return clf
+    cols = FEATURES if member == "extended" else FEATURES[:CORE]
+    x = features(train)[:, : len(cols)]
+    if member == "listwise":
+        # Rows are sorted by cutoff, segment, user and candidate rank. Negatives
+        # are subsampled, so the first retained rank can be larger than one.
+        start = np.r_[True, np.any(train[1:, :3] != train[:-1, :3], axis=1)]
+        group = np.cumsum(start) - 1
+        # QuerySoftMax has zero signal in groups without a retrieved target.
+        # This filter never applies to either validation day or inference.
+        keep = (np.bincount(group, weights=y) > 0)[group]
+        pool = Pool(
+            np.ascontiguousarray(x[keep]),
+            y[keep],
+            group_id=group[keep],
+            group_weight=weights[keep],
+            feature_names=cols,
+            thread_count=THREADS,
+        )
+        model = CatBoostRanker(
+            loss_function="QuerySoftMax",
+            depth=6,
+            iterations=240,
+            learning_rate=0.13,
+            border_count=80,
+            l2_leaf_reg=1.5,
+            random_seed=8315,
+            **COMMON,
+        )
+    else:
+        pool = Pool(
+            np.ascontiguousarray(x), y, weight=weights, feature_names=cols, thread_count=THREADS
+        )
+        if member == "core":
+            model = CatBoostClassifier(
+                loss_function="Logloss",
+                depth=7,
+                iterations=320,
+                learning_rate=0.107,
+                border_count=96,
+                l2_leaf_reg=2.7,
+                random_seed=SEED,
+                **COMMON,
+            )
+        elif member == "extended":
+            model = CatBoostClassifier(
+                loss_function="Logloss",
+                depth=6,
+                iterations=360,
+                learning_rate=0.121,
+                border_count=80,
+                l2_leaf_reg=2.2,
+                random_seed=703,
+                **COMMON,
+            )
+        else:
+            raise ValueError(member)
+    model.fit(pool)
+    return model
+
+
+def train_ensemble(cache, checkpoint):
+    train = from_file(cache / "train.bin")
+    assert train[:, DAY].min() >= 3
+    members = [fit_member(train, member) for member in ("core", "extended", "listwise")]
+    # Average raw scores. This is equivalent to one CatBoost model at inference.
+    model = sum_models(members, weights=[1 / 3] * 3)
+    assert model.feature_names_ == FEATURES
+    model.save_model(str(checkpoint))
 
 
 def evaluate(rows, scores):
@@ -82,70 +134,37 @@ def summarize(vectors):
     }
 
 
-def validation(cache):
-    train = from_file(cache / "train.bin")
-    valid = from_file(cache / "valid.bin")
-    assert train[:, DAY].min() >= 2 and np.all(valid[:, DAY] == 1)
-    print("Train, validation:", train.shape, valid.shape, flush=True)
-    locs = np.flatnonzero(valid[:, RANK] == 1)
+def score_day(rows, model):
+    starts = np.flatnonzero(rows[:, RANK] == 1)
+    pred = model.predict(
+        np.ascontiguousarray(features(rows)), prediction_type="RawFormulaVal", thread_count=THREADS
+    )
+    result = evaluate(rows, pred)
     report = {
-        "fit_rows": len(train),
-        "validation_queries": len(locs),
-        "validation_users": len(np.unique(valid[locs, QUERY])),
-        "eligible_contacts": int(valid[locs, NREL].sum()),
-        "retrieved_contacts": int(valid[:, LABEL].sum()),
+        "queries": len(starts),
+        "buyers": len(np.unique(rows[starts, QUERY])),
+        "eligible_contacts": int(rows[starts, NREL].sum()),
+        "retrieved_contacts": int(rows[:, LABEL].sum()),
+        "retrieval": summarize(evaluate(rows, -rows[:, RANK])),
+        "ensemble": summarize(result),
     }
-    x = features(valid)
-    base = evaluate(valid, -x[:, FEATURES.index("pop_rank")])
-    retrieval = evaluate(valid, -valid[:, RANK])
-    report["popularity"] = summarize(base)
-    del report["popularity"]["Recall@100"]
-    report["retrieval"] = summarize(retrieval)
-    print(report, flush=True)
-    clf = make_model(train)
-    clf.save_model(str(cache / "validation.cbm"))
-    val_pool = Pool(np.ascontiguousarray(x), feature_names=FEATURES, thread_count=THREADS)
-    for step, scores in enumerate(
-        clf.staged_predict(
-            val_pool, prediction_type="RawFormulaVal", eval_period=80, thread_count=THREADS
-        ),
-        1,
-    ):
-        result = evaluate(valid, scores)
-        print(80 * step, summarize(result), flush=True)
-    report["catboost"] = summarize(result)
-    # Paired cluster bootstrap. One buyer may issue several correlated queries.
-    _, cluster = np.unique(valid[locs, QUERY], return_inverse=True)
-    changes = np.bincount(cluster, weights=result[0] - retrieval[0])
-    sizes = np.bincount(cluster)
-    rng = np.random.default_rng(SEED)
-    draws = []
-    for _ in range(20):
-        idx = rng.integers(len(sizes), size=(100, len(sizes)))
-        draws.extend(changes[idx].sum(1) / sizes[idx].sum(1))
-    report["ndcg_lift_vs_retrieval"] = {
-        "point": round(float((result[0] - retrieval[0]).mean()), 8),
-        "cluster_bootstrap_95pct": np.quantile(draws, [0.025, 0.975]).round(8).tolist(),
-    }
-    importance = sorted(zip(FEATURES, clf.feature_importances_.tolist()), key=lambda x: -x[1])
-    report["importance_top_12"] = {k: round(v, 4) for k, v in importance[:12]}
+    return report, rows[starts, :3], result
+
+
+def validation(cache, checkpoint, dest):
+    model = CatBoost().load_model(str(checkpoint))
+    report = {}
+    totals = []
+    for day in (2, 1):
+        rows = from_file(cache / f"d{day}.bin")
+        assert np.all(rows[:, DAY] == day)
+        summary, _, metrics = score_day(rows, model)
+        report[f"day_minus_{day}"] = summary
+        totals.append(np.stack(metrics))
+        del rows
+    report["pooled"] = summarize(np.concatenate(totals, axis=1))
     print(json.dumps(report, indent=2), flush=True)
-    (cache / "validation.json").write_text(json.dumps(report, indent=2) + "\n")
-
-
-def final_fit(cache, output):
-    train = from_file(cache / "train.bin")
-    valid = from_file(cache / "valid.bin")
-    # Repeat the C++ rule for selecting a fifth of the day -1 negatives.
-    h = valid[:, QUERY].astype("uint32") * np.uint32(2654435761)
-    h += valid[:, ITEM].astype("uint32") * np.uint32(2246822519)
-    h = (h ^ (h >> 16)) * np.uint32(0x7FEB352D)
-    keep = ((h ^ (h >> 15)) % 5 == 0) | (valid[:, LABEL] == 1)
-    all_rows = np.concatenate((valid[keep], train))
-    del valid, train
-    print("Final training rows", len(all_rows), flush=True)
-    clf = make_model(all_rows)
-    clf.save_model(str(output))
+    (dest / "validation.json").write_text(json.dumps(report, indent=2) + "\n")
 
 
 def candidate_batches(executable, cache, workers):
@@ -185,7 +204,7 @@ def top_ten(rows, clf):
 
 def predict(cache, data, dest, checkpoint, workers=4):
     dest.mkdir(parents=True, exist_ok=True)
-    clf = CatBoostClassifier().load_model(str(checkpoint))
+    clf = CatBoost().load_model(str(checkpoint))
     assert clf.feature_names_ == FEATURES
     extra = pl.read_parquet(data / "requests_extra.parquet", columns=["request_id"])
     main = pl.read_parquet(data / "requests.parquet", columns=["request_id"]).with_row_index(
@@ -225,8 +244,8 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, default=4)
     args = parser.parse_args()
     if args.action == "validate":
-        validation(args.cache)
+        validation(args.cache, args.checkpoint, args.dest)
     elif args.action == "fit":
-        final_fit(args.cache, args.checkpoint)
+        train_ensemble(args.cache, args.checkpoint)
     else:
         predict(args.cache, args.data, args.dest, args.checkpoint, args.workers)

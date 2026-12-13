@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
-TRAIN_DAYS = (2, 3, 4, 5, 7, 9, 12)
+TRAIN_DAYS = (3, 4, 5, 6, 7, 8, 9, 10, 12, 14)
 
 
 def call(*cmd, stdout=None):
@@ -23,8 +23,9 @@ def main():
     )
     parser.add_argument("--out", type=Path, default=Path("result"))
     parser.add_argument(
-        "--retrain", action="store_true", help="evaluate and refit on historical cutoffs"
+        "--retrain", action="store_true", help="train the ensemble and run both validation days"
     )
+    parser.add_argument("--validate", action="store_true", help="evaluate the bundled model")
     parser.add_argument("--workers", type=int, default=4, choices=range(1, 9))
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
@@ -52,13 +53,17 @@ def main():
         model = [py, ROOT / "model.py"]
         checkpoint = ROOT / "ranker.cbm"
         if args.retrain:
-            for name, days in [("valid", (1,)), ("train", TRAIN_DAYS)]:
-                with (cache / f"{name}.bin").open("wb") as file:
-                    call(cache / "candidates", cache, args.workers, *days, stdout=file)
-            call(*model, "validate", "--cache", cache)
-            (cache / "validation.json").replace(args.out / "validation.json")
+            with (cache / "train.bin").open("wb") as file:
+                call(cache / "candidates", cache, args.workers, *TRAIN_DAYS, stdout=file)
             checkpoint = args.out / "refit.cbm"
             call(*model, "fit", "--cache", cache, "--checkpoint", checkpoint)
+        if args.retrain or args.validate:
+            for day in (2, 1):
+                with (cache / f"d{day}.bin").open("wb") as file:
+                    call(cache / "candidates", cache, args.workers, day, stdout=file)
+            call(
+                *model, "validate", "--cache", cache, "--checkpoint", checkpoint, "--dest", args.out
+            )
         call(
             *model,
             "predict",
