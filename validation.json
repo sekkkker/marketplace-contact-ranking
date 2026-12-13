@@ -1,0 +1,42 @@
+{
+  "fit_rows": 1035652,
+  "validation_queries": 9712,
+  "validation_users": 7716,
+  "eligible_contacts": 17206,
+  "retrieved_contacts": 5634,
+  "popularity": {
+    "NDCG@10": 0.02033028,
+    "Recall@10": 0.03675846
+  },
+  "retrieval": {
+    "NDCG@10": 0.14528295,
+    "Recall@100": 0.38092803,
+    "Recall@10": 0.20731268
+  },
+  "catboost": {
+    "NDCG@10": 0.16862604,
+    "Recall@100": 0.38092803,
+    "Recall@10": 0.23479965
+  },
+  "ndcg_lift_vs_retrieval": {
+    "point": 0.02334309,
+    "cluster_bootstrap_95pct": [
+      0.02069485,
+      0.02606326
+    ]
+  },
+  "importance_top_12": {
+    "retrieval_rank": 13.7348,
+    "seed_fraction": 5.1873,
+    "similarity_scaled": 4.2987,
+    "pair_count": 3.9385,
+    "coverage": 3.5857,
+    "visitors": 3.3757,
+    "recent_share": 3.3617,
+    "last_age": 3.2936,
+    "forward": 2.6565,
+    "retrieval_score": 2.6015,
+    "direct": 2.4484,
+    "cosine": 2.3344
+  }
+}
